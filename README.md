@@ -6,15 +6,26 @@ You register **instances**, **connections**, **tweens**, **child scopes**, **sig
 
 ---
 
-## Dependency
+## Install
 
-Scope uses [GoodSignal](https://devforum.roblox.com/t/lua-signal-class-comparison-optimal-goodsignal-class/1387063) (by stravant) for `NewSignal` and `OnCleanUp`. It is required at this path:
+### Wally
 
-```luau
-local gs = require(game.ReplicatedStorage.EventHandlers.GoodSignal)
+```toml
+[dependencies]
+Scope = "clanbob/scope@0.1.0"
 ```
 
-Put GoodSignal there, or change that line to wherever you keep it.
+```luau
+local ScopeModule = require(ReplicatedStorage.Packages.Scope)
+```
+
+### Rojo or by hand
+
+Sync this repo with Rojo (`default.project.json` builds a ModuleScript named `Scope` with `GoodSignal` inside it) or recreate that layout by hand. Then put the [Thread](https://github.com/clanbob/Luau-Thread-Pool) module **next to** `Scope` under the name `Thread`.
+
+### Bundled GoodSignal
+
+`src/GoodSignal.luau` is a modified copy of [GoodSignal](https://devforum.roblox.com/t/lua-signal-class-comparison-optimal-goodsignal-class/1387063) by stravant (MIT). It runs handlers on the Thread pool and adds `Signal:Destroy()` (which Scope relies on) and `Signal:FireDefered()`, so the official GoodSignal package can't be swapped in.
 
 ---
 
@@ -168,6 +179,10 @@ end
 
 return Controller
 ```
+
+## License
+
+MIT. See `LICENSE`. The bundled GoodSignal is MIT-licensed by stravant.
 
 ## Author
 

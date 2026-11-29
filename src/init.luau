@@ -18,7 +18,7 @@
 		TheRoyalDrew
 ]]
 
-local gs = require(game.ReplicatedStorage.EventHandlers.GoodSignal)
+local gs = require(script.GoodSignal)
 
 
 local Scope = {}
