@@ -1,8 +1,20 @@
 # Roblox Luau Scope
 
-`Scope.luau` is a lightweight lifecycle manager for Roblox projects written in Luau.
+`Scope.luau` is a lifetime and cleanup manager for Roblox projects written in Luau.
 
-It gives you one place to register **objects**, **connections**, **tweens**, **threads**, and **scope-bound async tasks**, then clean all of them up together when a system is no longer needed.
+You register **instances**, **connections**, **tweens**, **child scopes**, **signals** and **scope-bound async tasks** with one scope, then clean all of them up together when the system that owns them goes away.
+
+---
+
+## Dependency
+
+Scope uses [GoodSignal](https://devforum.roblox.com/t/lua-signal-class-comparison-optimal-goodsignal-class/1387063) (by stravant) for `NewSignal` and `OnCleanUp`. It is required at this path:
+
+```luau
+local gs = require(game.ReplicatedStorage.EventHandlers.GoodSignal)
+```
+
+Put GoodSignal there, or change that line to wherever you keep it.
 
 ---
 
@@ -15,19 +27,7 @@ Roblox gameplay code often creates temporary resources:
 - VFX tweens and delayed callbacks
 - Background threads started with `task.spawn`
 
-Without a central owner, these resources can keep running after the feature that created them is gone. `Scope` solves this by grouping ownership and teardown into one object.
-
----
-
-## What Scope tracks
-
-A `Scope` instance can track:
-
-- **Instances** → cleaned with `:Destroy()`
-- **Tweens** → cleaned with `:Cancel()`
-- **RBXScriptConnections** → cleaned with `:Disconnect()`
-- **Child scopes** → cleaned with `:CleanUp()`
-- **Registered threads/tasks** via `ScopeTasks` and `AddTask`
+Without one owner, these keep running after the feature that created them is gone. A scope groups ownership and teardown into one object.
 
 ---
 
@@ -38,13 +38,11 @@ local ScopeModule = require(path.To.Scope)
 
 local scope = ScopeModule.New()
 
--- Track instances/connections/tweens
 scope:Add(workspace.TempPart)
 scope:Add(button.MouseButton1Click:Connect(function()
 	print("clicked")
 end))
 
--- Scope-bound async work
 scope.ScopeTasks:Delay(1, function()
 	print("Delayed work")
 end)
@@ -54,10 +52,10 @@ child.ScopeTasks:Interval(0.5, function()
 	print("running in child")
 end)
 
--- Stop all tracked work/resources for this scope and its children
+-- stop everything tracked by this scope and its children; the scope can be reused
 scope:CleanUp()
 
--- Optional final teardown of the scope table itself
+-- final teardown, the scope can't be used after this
 scope:Destroy()
 ```
 
@@ -65,71 +63,81 @@ scope:Destroy()
 
 ## API reference
 
-### Module API
+### Module
 
 #### `ScopeModule.New(): Scope`
-Creates and returns a fresh scope.
+Creates a new scope.
 
 ### Scope methods
 
-#### `scope:Add(object)`
-Registers an object for cleanup. Supported default cleanup methods are determined by `typeof`:
+#### `scope:Add(object, method_name?)`
+Registers an object for cleanup. `method_name` is the method called on cleanup. Without it, the method is chosen by type:
 
 - `Instance` → `Destroy`
 - `Tween` → `Cancel`
 - `RBXScriptConnection` → `Disconnect`
-- Other table/userdata values attempt `Destroy`
+- any other table or userdata → `Destroy`
 
-Functions and raw threads are rejected by `Add`.
+Functions and raw threads are rejected with a warning (use `AddTask` for threads). Adding the same object twice warns and does nothing.
 
-#### `scope:AddTask(thread)`
-Registers an existing thread so it will be cancelled when the scope is cleaned.
+#### `scope:Remove(object)`
+Stops tracking an object without cleaning it up.
+
+#### `scope:AddTask(thread): number`
+Registers a running thread so it is cancelled on cleanup, and returns its task index. Best kept for threads that never end on their own, since the scope can't tell when a thread has finished.
+
+#### `scope:CancelScopeTask(index)`
+Cancels one task by the index a task method returned, and stops tracking it.
+
+#### `scope:DropScopeTask(index): thread?`
+Stops tracking one task without cancelling it, and returns its thread.
 
 #### `scope:CreateChild(): Scope`
-Creates a nested child scope and registers it under the current scope. Cleaning the parent also cleans the child.
+Creates a child scope. Cleaning the parent cleans the child. Destroying the child removes it from its parent.
+
+#### `scope:NewSignal(): Signal`
+Creates a GoodSignal that is destroyed with the scope.
+
+#### `scope:OnCleanUp(fn, once?): Connection`
+Runs `fn` after each `CleanUp`, or only after the next one if `once` is `true`.
+
+#### `scope:HasItems(): boolean`
+`true` if the scope tracks any object or task.
 
 #### `scope:CleanUp()`
-Cancels registered scope tasks, invokes cleanup methods on tracked objects, then clears internal tracking tables. The scope remains reusable after cleanup.
+Cancels all scope tasks, then cleans up every tracked object. Each object is cleaned in a protected call, so one failing cleanup is warned and doesn't stop the rest. Fires the `OnCleanUp` listeners last. The scope stays usable.
 
 #### `scope:Destroy()`
-Calls `CleanUp()`, then clears the scope object and removes its metatable. Use when the scope itself should no longer be used.
+Leaves its parent scope (if any), calls `CleanUp()`, destroys the `OnCleanUp` signal, then clears the scope and removes its metatable.
 
 ### `scope.ScopeTasks` methods
 
-#### `scope.ScopeTasks:Delay(time, fn, ...)`
-Runs `fn(...)` after `time` seconds via `task.delay`, while still being cancellable through scope cleanup.
+Every method that starts a task returns its index, for use with `CancelScopeTask` or `DropScopeTask`.
 
-#### `scope.ScopeTasks:Wait(time)`
-Registers the current coroutine with the scope, waits for `time`, then unregisters if still active.
+| Method | What it does |
+| --- | --- |
+| `Delay(time, fn, ...) -> number` | Runs `fn(...)` after `time` seconds (`task.delay`). |
+| `Defer(fn, ...) -> number` | Runs `fn(...)` deferred (`task.defer`). |
+| `Spawn(fn, ...) -> number` | Runs `fn(...)` now (`task.spawn`). A `fn` that finishes without yielding isn't kept. |
+| `Interval(time, fn) -> number` | Calls `fn()` every `time` seconds until the scope is cleaned up. |
+| `Wrap(fn) -> (...) -> ()` | Returns a function that runs `fn` through `Spawn` on each call. |
+| `Wait(time)` | Registers the current thread and waits `time` seconds. If the scope is cleaned up first, the thread is cancelled and the code after `Wait` never runs. |
+| `CleanUp()` | Cancels every tracked task. |
 
-#### `scope.ScopeTasks:Defer(fn, ...)`
-Schedules `fn(...)` with `task.defer`, tracked by the scope.
-
-#### `scope.ScopeTasks:Spawn(fn, ...)`
-Schedules `fn(...)` with `task.spawn`, tracked by the scope.
-
-#### `scope.ScopeTasks:Interval(time, fn)`
-Starts a loop that waits `time` and calls `fn()` repeatedly until the scope is cleaned.
-
-#### `scope.ScopeTasks:Wrap(fn)`
-Returns a function wrapper that runs `fn` through `Spawn`, automatically tying each call to the scope.
-
-#### `scope.ScopeTasks:CleanUp()`
-Cancels all tracked task threads and clears the task registry.
+A task that tries to cancel itself (or the thread that resumed it) during cleanup is cancelled right after it yields or ends.
 
 ---
 
-## Recommended usage patterns
+## Recommended usage
 
-- **One scope per controller/system** (UI controller, combat state, quest tracker, etc.).
-- **Create child scopes** for sub-features that should die with their parent.
-- **Prefer `ScopeTasks`** over raw task helpers when work should stop on teardown.
-- **Call `CleanUp()`** when reusing a controller.
-- **Call `Destroy()`** when the controller itself is permanently removed.
+- **One scope per controller or system** (UI controller, combat state, quest tracker, and so on).
+- **Child scopes** for sub-features that should end with their parent.
+- **`ScopeTasks`** instead of raw `task` calls for work that should stop on teardown.
+- **`CleanUp()`** when reusing a controller, **`Destroy()`** when removing it for good.
 
 ---
 
-## Example pattern (controller lifecycle)
+## Example: controller lifetime
 
 ```luau
 local ScopeModule = require(path.To.Scope)
@@ -147,11 +155,8 @@ function Controller.new(gui)
 		print("pressed")
 	end))
 
-	self.scope.ScopeTasks:Spawn(function()
-		while true do
-			task.wait(1)
-			print("heartbeat")
-		end
+	self.scope.ScopeTasks:Interval(1, function()
+		print("heartbeat")
 	end)
 
 	return self
@@ -164,4 +169,6 @@ end
 return Controller
 ```
 
-This keeps all controller-created resources bound to a single lifecycle owner.
+## Author
+
+TheRoyalDrew
