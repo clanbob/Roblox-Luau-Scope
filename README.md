@@ -2,7 +2,7 @@
 
 `Scope.luau` is a lifetime and cleanup manager for Roblox projects written in Luau.
 
-You register **instances**, **connections**, **tweens**, **child scopes**, **signals** and **scope-bound async tasks** with one scope, then clean all of them up together when the system that owns them goes away.
+You register **instances**, **connections**, **tweens**, **child scopes**, **signals**, **functions** and **scope-bound async tasks** with one scope, then clean all of them up together when the system that owns them goes away.
 
 ---
 
@@ -12,7 +12,7 @@ You register **instances**, **connections**, **tweens**, **child scopes**, **sig
 
 ```toml
 [dependencies]
-Scope = "clanbob/scope@0.1.0"
+Scope = "clanbob/scope@0.2.0"
 ```
 
 ```luau
@@ -25,7 +25,7 @@ Sync this repo with Rojo (`default.project.json` builds a ModuleScript named `Sc
 
 ### Bundled GoodSignal
 
-`src/GoodSignal.luau` is a modified copy of [GoodSignal](https://devforum.roblox.com/t/lua-signal-class-comparison-optimal-goodsignal-class/1387063) by stravant (MIT). It runs handlers on the Thread pool and adds `Signal:Destroy()` (which Scope relies on) and `Signal:FireDefered()`, so the official GoodSignal package can't be swapped in.
+`src/GoodSignal.luau` is a modified copy of [GoodSignal](https://devforum.roblox.com/t/lua-signal-class-comparison-optimal-goodsignal-class/1387063) by stravant (MIT). It runs handlers on the Thread pool and adds `Signal:Destroy()`, `Signal:HasListeners()` and `Signal:FireDefered()`. Scope relies on `Destroy`, so the official GoodSignal package can't be swapped in.
 
 ---
 
@@ -54,6 +54,10 @@ scope:Add(button.MouseButton1Click:Connect(function()
 	print("clicked")
 end))
 
+scope:Add(function()
+	print("runs when the scope is cleaned up")
+end)
+
 scope.ScopeTasks:Delay(1, function()
 	print("Delayed work")
 end)
@@ -81,15 +85,25 @@ Creates a new scope.
 
 ### Scope methods
 
-#### `scope:Add(object, method_name?)`
-Registers an object for cleanup. `method_name` is the method called on cleanup. Without it, the method is chosen by type:
+#### `scope:Add(object, method_name?): object`
+Registers an object for cleanup and returns it. `method_name` is the method called on cleanup. Without it, the method is chosen by type:
 
 - `Instance` → `Destroy`
 - `Tween` → `Cancel`
 - `RBXScriptConnection` → `Disconnect`
-- any other table or userdata → `Destroy`
+- table → `Destroy`, or `Disconnect` if it has no `Destroy`
+- function → it is called once
 
-Functions and raw threads are rejected with a warning (use `AddTask` for threads). Adding the same object twice warns and does nothing.
+A table without that method is an error right away. Raw threads are rejected with a warning (use `AddTask`). Adding the same object twice warns and does nothing.
+
+#### `scope:Set(name, object?, method_name?): object`
+Adds an object under a name and cleans up what the name held before. Without an object it only cleans up the old one. An object that is already in the scope moves to the name. `Remove` and `CleanUp` free the name.
+
+```luau
+scope:Set("Highlight", first_highlight)
+scope:Set("Highlight", second_highlight) -- destroys the first one
+scope:Set("Highlight", nil) -- destroys the second one
+```
 
 #### `scope:Remove(object)`
 Stops tracking an object without cleaning it up.
@@ -113,17 +127,22 @@ Creates a GoodSignal that is destroyed with the scope.
 Runs `fn` after each `CleanUp`, or only after the next one if `once` is `true`.
 
 #### `scope:HasItems(): boolean`
-`true` if the scope tracks any object or task.
+`true` if the scope tracks any object, or a task that hasn't ended.
+
+#### `scope:IsDestroyed(): boolean`
+`true` from the moment `Destroy` is called. It is the only method that still works on a destroyed scope, so check it after a yield.
 
 #### `scope:CleanUp()`
-Cancels all scope tasks, then cleans up every tracked object. Each object is cleaned in a protected call, so one failing cleanup is warned and doesn't stop the rest. Fires the `OnCleanUp` listeners last. The scope stays usable.
+Cancels all scope tasks, then cleans up every tracked object. Each object is cleaned in a protected call, so one failing cleanup is warned and doesn't stop the rest. An object added while the scope is being cleaned up is cleaned up too. Fires the `OnCleanUp` listeners last. The scope stays usable.
 
 #### `scope:Destroy()`
-Leaves its parent scope (if any), calls `CleanUp()`, destroys the `OnCleanUp` signal, then clears the scope and removes its metatable.
+Leaves its parent scope (if any), calls `CleanUp()`, destroys the `OnCleanUp` signal, then clears the scope. After that every method except `IsDestroyed` errors.
+
+A `ScopeTasks` you still hold starts nothing and returns `nil`, and its `Wait` ends the thread that calls it.
 
 ### `scope.ScopeTasks` methods
 
-Every method that starts a task returns its index, for use with `CancelScopeTask` or `DropScopeTask`.
+`Delay`, `Defer`, `Spawn` and `Interval` return the task's index, for use with `CancelScopeTask` or `DropScopeTask`.
 
 | Method | What it does |
 | --- | --- |
@@ -131,7 +150,7 @@ Every method that starts a task returns its index, for use with `CancelScopeTask
 | `Defer(fn, ...) -> number` | Runs `fn(...)` deferred (`task.defer`). |
 | `Spawn(fn, ...) -> number` | Runs `fn(...)` now (`task.spawn`). A `fn` that finishes without yielding isn't kept. |
 | `Interval(time, fn) -> number` | Calls `fn()` every `time` seconds until the scope is cleaned up. |
-| `Wrap(fn) -> (...) -> ()` | Returns a function that runs `fn` through `Spawn` on each call. |
+| `Wrap(fn, ...) -> (...) -> ()` | Returns a function that runs `fn` through `Spawn` on each call. The arguments given to `Wrap` come first, then those of the call. |
 | `Wait(time)` | Registers the current thread and waits `time` seconds. If the scope is cleaned up first, the thread is cancelled and the code after `Wait` never runs. |
 | `CleanUp()` | Cancels every tracked task. |
 

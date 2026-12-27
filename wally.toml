@@ -1,7 +1,7 @@
 [package]
 name = "clanbob/scope"
 description = "Lifetime and cleanup manager for Roblox Luau with scope-bound tasks"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 authors = ["TheRoyalDrew"]
 realm = "shared"
@@ -10,4 +10,4 @@ repository = "https://github.com/clanbob/Roblox-Luau-Scope"
 exclude = [".github"]
 
 [dependencies]
-Thread = "clanbob/thread-pool@0.1.0"
+Thread = "clanbob/thread-pool@0.2.0"

@@ -13,8 +13,11 @@
 --   local connection = sig:Connect(function(arg1, arg2, ...) ... end)        --
 --   sig:Fire(arg1, arg2, ...)                                                --
 --   connection:Disconnect()                                                  --
+--   local is_connected = connection.Connected                                --
+--   sig:FireDefered(arg1, arg2, ...) for the listeners it has right now      --
 --   sig:DisconnectAll()                                                      --
 --   local arg1, arg2, ... = sig:Wait()                                       --
+--   local is_heard = sig:HasListeners()                                      --
 --                                                                            --
 -- Licence:                                                                   --
 --   Licenced under the MIT licence.                                          --
@@ -24,7 +27,8 @@
 --------------------------------------------------------------------------------
 
 -- * MODFIYED TO USE THREAD MODULE FOR BETTER OPTIMZTION *
-local dynamic_pool = require(script.Parent.Parent.Thread).DynamicPool(64, 30)
+-- the adapter pool keeps one runner ready for every memory category, and reuses the ones that yielded too
+local adapter_pool = require(script.Parent.Parent.Thread).AdapterPool()
 
 
 -- Connection class
@@ -33,15 +37,18 @@ Connection.__index = Connection
 
 function Connection.new(signal, fn)
 	return setmetatable({
-		_connected = true,
+		Connected = true,
 		_signal = signal,
 		_fn = fn,
+		_lane = adapter_pool:GetLane(debug.getmemorycategory()), -- a handler's memory is counted under the code that connected it
 		_next = false,
+		_waiter = false,
 	}, Connection)
 end
 
 function Connection:Disconnect()
-	self._connected = false
+	self.Connected = false
+	self._fn = false
 
 	-- Unhook the node, but DON'T clear it. That way any fire calls that are
 	-- currently sitting on this node will be able to iterate forwards off of
@@ -79,13 +86,17 @@ setmetatable(Connection, {
 local Signal = {}
 Signal.__index = Signal
 
-function Signal.new()
+function Signal.new<T...>(): Signal<T...>
 	return setmetatable({
 		_handlerListHead = false,
-	}, Signal)
+	}, Signal) :: any
 end
 
 function Signal:Connect(fn)
+	if type(fn) ~= "function" then
+		error(`[GoodSignal]: Connect needs a function, got {typeof(fn)}`, 2)
+	end
+
 	local connection = Connection.new(self, fn)
 	if self._handlerListHead then
 		connection._next = self._handlerListHead
@@ -96,56 +107,95 @@ function Signal:Connect(fn)
 	return connection
 end
 
--- Disconnect all handlers. Since we use a linked list it suffices to clear the
--- reference to the head handler.
-function Signal:DisconnectAll()
-	self._handlerListHead = false
+-- *ADDED* a thread that was cancelled during Wait cant hear anything anymore
+local function is_dead_waiter(item)
+	return item._waiter and coroutine.status(item._waiter) == "dead"
 end
 
 -- *ADDED*
-function Signal:Destroy()
-	self._handlerListHead = false
+function Signal:HasListeners(): boolean
+	local item = self._handlerListHead
+	while item and is_dead_waiter(item) do
+		item = item._next
+	end
+	return item ~= false
 end
 
--- Signal:Fire(...) implemented by running the handler functions on the
--- coRunnerThread, and any time the resulting thread yielded without returning
--- to us, that means that it yielded to the Roblox scheduler and has been taken
--- over by Roblox scheduling, meaning we have to make a new coroutine runner.
-function Signal:Fire(...)
+local function resume_waiter(waiter)
+	if coroutine.status(waiter) == "suspended" then
+		task.spawn(waiter)
+	end
+end
+
+-- Disconnect all handlers.
+function Signal:DisconnectAll()
 	local item = self._handlerListHead
+	self._handlerListHead = false
 	while item do
-		if item._connected then
-			dynamic_pool:Spawn(item._fn, ...)
+		item.Connected = false
+		item._fn = false
+		if item._waiter then
+			task.defer(resume_waiter, item._waiter)
 		end
 		item = item._next
 	end
 end
 
+-- *ADDED*
+function Signal:Destroy()
+	self:DisconnectAll()
+end
+
+-- Signal:Fire(...) gives the whole list to one worker of the pool, which calls the handlers one after the other.
+-- When a handler yields or errors, or the next one was connected under another memory category, another worker goes on.
+function Signal:Fire(...)
+	local head = self._handlerListHead
+	if head then
+		adapter_pool:SpawnList(head, ...)
+	end
+end
+
+-- *ADDED* new handlers go in front of the list, so firing from the current head leaves out later ones
 function Signal:FireDefered(...)
-	if not self._handlerListHead then
+	local head = self._handlerListHead
+	if not head then
 		return
 	end
-	task.defer(self.Fire, self, ...)
+	task.defer(Signal.Fire, {_handlerListHead = head}, ...)
 end
 
 -- Implement Signal:Wait() in terms of a temporary connection using
 -- a Signal:Connect() which disconnects itself.
 function Signal:Wait()
+	local item = self._handlerListHead
+	while item do
+		if is_dead_waiter(item) then
+			item:Disconnect()
+		end
+		item = item._next
+	end
+
 	local waitingCoroutine = coroutine.running()
 	local cn;
 	cn = self:Connect(function(...)
 		cn:Disconnect()
+		if coroutine.status(waitingCoroutine) ~= "suspended" then return end
 		task.spawn(waitingCoroutine, ...)
 	end)
+	cn._waiter = waitingCoroutine
 	return coroutine.yield()
 end
 
 -- Implement Signal:Once() in terms of a connection which disconnects
 -- itself before running the handler.
 function Signal:Once(fn)
+	if type(fn) ~= "function" then
+		error(`[GoodSignal]: Once needs a function, got {typeof(fn)}`, 2)
+	end
+
 	local cn;
 	cn = self:Connect(function(...)
-		if cn._connected then
+		if cn.Connected then
 			cn:Disconnect()
 		end
 		fn(...)
@@ -153,7 +203,7 @@ function Signal:Once(fn)
 	return cn
 end
 
-Signal.pool = dynamic_pool
+Signal.pool = adapter_pool
 
 -- Make signal strict
 setmetatable(Signal, {
@@ -164,5 +214,22 @@ setmetatable(Signal, {
 		error(("Attempt to set Signal::%s (not a valid member)"):format(tostring(key)), 2)
 	end
 })
+
+export type Connection = {
+	Connected: boolean,
+	Disconnect: (self: Connection) -> (),
+	Destroy: (self: Connection) -> (),
+}
+
+export type Signal<T...> = {
+	Connect: (self: Signal<T...>, fn: (T...) -> ()) -> Connection,
+	Once: (self: Signal<T...>, fn: (T...) -> ()) -> Connection,
+	Wait: (self: Signal<T...>) -> T...,
+	Fire: (self: Signal<T...>, T...) -> (),
+	FireDefered: (self: Signal<T...>, T...) -> (),
+	HasListeners: (self: Signal<T...>) -> boolean,
+	DisconnectAll: (self: Signal<T...>) -> (),
+	Destroy: (self: Signal<T...>) -> (),
+}
 
 return Signal
